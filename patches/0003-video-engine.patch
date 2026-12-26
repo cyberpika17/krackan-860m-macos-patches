@@ -1,0 +1,15 @@
+diff --git a/userspace/mesboot/mesboot_vcn.inc b/userspace/mesboot/mesboot_vcn.inc
+index e14f68e..97aea9a 100644
+--- a/userspace/mesboot/mesboot_vcn.inc
++++ b/userspace/mesboot/mesboot_vcn.inc
+@@ -290,7 +290,9 @@ static int vcn_held_by_kext(void)
+ 
+ static int vcn_cmd(int argc, char **argv)
+ {
+-   if (chip->id != RDNA3_CHIP_STRIX_POINT) { fprintf(stderr, "mesboot vcn: Strix Point (VCN 4.0.5) only\n"); return 1; }
++   // Krackan (860M): its ip_discovery table lists VCN 4.0.5 at 0x7800/0x7e00 and MMHUB 3.3.0 at 0x13200/0x1a000, the
++   // same versions and bases as the 880M, so vcn_regs_strix.h and vcn_4_0_5.bin apply unchanged (Linux: same cg/pg flags)
++   if (!rdna3_is_gc115(chip)) { fprintf(stderr, "mesboot vcn: Strix Point / Krackan (VCN 4.0.5) only\n"); return 1; }
+    vcn_fb_start = (uint64_t)(rd_abs(MMMC_VM_FB_LOCATION_BASE) & 0xffffff) << 24;
+    const char *op = argc > 2 ? argv[2] : "status";
+    if (!strcmp(op, "status")) { vcn_status("now"); printf("  PhxBringup holds the ring: %s\n", vcn_held_by_kext() ? "yes" : "no"); return 0; }

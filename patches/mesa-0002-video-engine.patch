@@ -1,0 +1,14 @@
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 4df8986..476b6b2 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -487,7 +487,8 @@ static bool
+ acd_vcn(struct acd_device *dev, uint32_t *fw_out)
+ {
+    struct n48n_info k;
+-   if (!dev->core->kext || strcmp(dev->canned->name, "strix1") || acd_kext_query_info(dev->core->kext, &k) ||
++   if (!dev->core->kext || (strcmp(dev->canned->name, "strix1") && strcmp(dev->canned->name, "krackan1")) ||
++       acd_kext_query_info(dev->core->kext, &k) ||
+        !(k.flags & N48N_INFO_VCN))
+       return false;
+    if (fw_out)

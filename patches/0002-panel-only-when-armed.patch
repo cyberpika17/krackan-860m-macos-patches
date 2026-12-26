@@ -1,0 +1,39 @@
+diff --git a/kernel/PhxAccel/accel/phxfb.cpp b/kernel/PhxAccel/accel/phxfb.cpp
+index 6fa1b05..e927e8c 100644
+--- a/kernel/PhxAccel/accel/phxfb.cpp
++++ b/kernel/PhxAccel/accel/phxfb.cpp
+@@ -822,10 +822,12 @@ static int phxfb_remeasure_sysctl SYSCTL_HANDLER_ARGS
+ 
+ // One boot per arming: `nvram phxfb-boot=1` lets the next start take the panel, and start removes the variable and
+ // commits NVRAM at once, so a boot that panics after this point comes back on the firmware framebuffer without hands.
+-static void consumeOptionalBootArming()
++// 860M port: the arming is a real gate again (as the comment above and the docs describe): returns whether the
++// variable was set, and start() leaves the panel to the firmware framebuffer when it was not.
++static bool consumeOptionalBootArming()
+ {
+     IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+-    if (!opts) return;
++    if (!opts) return false;
+     OSObject *o = opts->copyProperty("phxfb-boot");
+     const bool armed = o != nullptr;
+     bool stuck = false;
+@@ -839,6 +841,7 @@ static void consumeOptionalBootArming()
+         OSSafeReleaseNULL(o);
+     }
+     opts->release();
++    return armed;
+ }
+ 
+ static bool verifyConsoleBarCandidate(IODeviceMemory *barMem, uint32_t barIdx, uint64_t barOff,
+@@ -929,7 +932,10 @@ bool PhxAMDFB::start(IOService *provider)
+         PFBLOG("-phxfboff/-strixfboff: leaving the firmware framebuffer");
+         return false;
+     }
+-    consumeOptionalBootArming();
++    if (!consumeOptionalBootArming()) {
++        PFBLOG("not armed (nvram phxfb-boot is not set): leaving the firmware framebuffer");
++        return false;
++    }
+     fPCI = OSDynamicCast(IOPCIDevice, provider);
+     if (!fPCI) return false;
+     if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {

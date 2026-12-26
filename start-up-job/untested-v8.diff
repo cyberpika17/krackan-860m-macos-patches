@@ -1,0 +1,165 @@
+--- yoga-gpu-boot-v7.sh	2026-12-26 02:36:42
++++ yoga-gpu-boot.sh	2026-12-26 02:45:44
+@@ -32,6 +32,13 @@
+ #   firmware in $G/vcn, not the ones above. Not announced to macOS as VP9 decoder or as encoder (neither is installed).
+ #   If a start dies in this step or within 20 s after it (vcn-pending is still there at the next one), or the engine
+ #   does not start, vcn-on is renamed to vcn-on.failed: videos are then decoded by the CPU, as before.
++# v8 (2026-12-26): an ordinary shutdown or restart while this job is still working is not a failure any more (on 12-25 a
++#   restart 25 s after the start had switched everything off). At a shutdown launchd sends TERM and kills the job 5 s
++#   later: the TERM trap takes the markers away, after the tool that is talking to the GPU has returned; the long waits
++#   end at once. If the job was killed before it could do that, the next start asks the system log whether the Mac was
++#   shut down in an orderly way (cut_short); that excuse is good for one time in a row (<marker>.cut). A freeze, a panic
++#   or a forced power-off leaves neither proof and is treated as before. phxfb-boot has been used up by then, so the
++#   start after an interrupted one is plain (see v4) and arms the next; nothing is written to NVRAM during a shutdown.
+ # Safety: a marker (pending) is written before anything is sent and removed at the end; if it is
+ #   still there at the next boot, the job switches itself off. A failure with PhxAMDFB on the panel
+ #   disarms it and restarts the Mac once (after a 5 minute wait, see fail()), which comes back on the
+@@ -85,6 +92,27 @@
+ accepted() { printf '%s\n' "$1" | grep -qF 'kr 0x00000000  status 0x00000000'; }
+ val() { local v; v="$(printf '%s\n' "$1" | sed -n "s/^$(printf '0x%05x' $(($2))): \(0x[0-9a-f]*\)\$/\1/p" | head -1)"; printf '%s' "${v:-0}"; }
+ 
++clean_end() {   # clean_end <boot second>: 0 = the system log shows an orderly shutdown as the end of that start
++  local n=0 v
++  case "$1" in ''|*[!0-9]*) return 1 ;; esac
++  while [ "$n" -lt 3 ]; do   # the first start (2) or shutdown (11) record after it decides; the log may still be coming up
++    v="$(perl -e 'alarm 10; exec @ARGV' syslog -F raw -k Facility com.apple.system.utmpx 2>/dev/null \
++      | sed -n 's/.*\[ut_type \([0-9]*\)\] .*\[ut_tv.tv_sec \([0-9]*\)\].*/\1 \2/p' | awk -v b="$1" '($1 == 2 || $1 == 11) && $2 > b + 5 { print $1; exit }')"
++    [ -z "$v" ] || break
++    sleep 1; n=$((n + 1))
++  done
++  [ "$v" = 11 ]
++}
++cut_short() {   # cut_short <marker>: 0 = left behind by an ordinary shutdown, for the first time in a row; the marker is gone then
++  [ -e "$1" ] && [ ! -e "$1.cut" ] && clean_end "$(cat "$1" 2>/dev/null)" && mv -f "$1" "$1.cut" && sync
++}
++interrupted() {   # TERM: shutdown or restart; launchd kills this job 5 s after the signal
++  trap '' TERM
++  rm -f "$PENDING" "$G/cppc-pending" "$G/vcn-pending"
++  say "stopped by a shutdown or restart during: $STEP; not a failure"
++  sync; exit 0
++}
++
+ DENY="mediaanalysisd photoanalysisd intelligenceplatformd duetexpertd suggestd corespotlightd WallpaperVideoExtension WallpaperAgent ScreenTimeWidgetExtension efilogin-helper ScreenSaverEngine"
+ allow_probe() { printf '# yoga-gpu-boot: Metal for the test tool only\nmetalprobe\n' > "$ALLOW"; }
+ allow_all() {   # allow_all <header note> [extra rule]
+@@ -97,13 +125,14 @@
+ # ---- reasons to do nothing
+ if [ "$(sysctl -n kern.safeboot 2>/dev/null)" = 1 ]; then say "safe mode: nothing to do"; release_fb; disarm_leftover; exit 0; fi
+ if [ -e "$OFF" ]; then say "switched off ($OFF exists): nothing to do"; quiet_exit; fi
++cut_short "$PENDING" && say "the previous attempt (boot $(cat "$PENDING.cut" 2>/dev/null)) was cut short by an ordinary shutdown: not a failure, going on"
+ if [ -e "$PENDING" ] && on_trial; then
+   drop_trial "the trial start (boot $(cat "$PENDING" 2>/dev/null)) did not finish; going on without it"
+-  rm -f "$PENDING"
++  rm -f "$PENDING" "$PENDING.cut"
+ fi
+ if [ -e "$PENDING" ]; then
+   say "the previous attempt (boot $(cat "$PENDING" 2>/dev/null)) did not finish: switching this job off and disarming PhxAMDFB"
+-  date > "$OFF"; rm -f "$PENDING" "$G/confirmed"; nvram -d phxfb-boot 2>/dev/null; echo apps > "$G/mode"; allow_probe; sync
++  date > "$OFF"; rm -f "$PENDING" "$PENDING.cut" "$G/confirmed"; nvram -d phxfb-boot 2>/dev/null; echo apps > "$G/mode"; allow_probe; sync
+   result FAIL "previous attempt did not finish; job switched off"
+   quiet_exit
+ fi
+@@ -135,18 +164,22 @@
+   exit 0
+ fi
+ allow_probe
++STEP="GPU bring-up"; trap interrupted TERM
+ printf '%s\n' "$BOOT_SEC" > "$PENDING"; sync
+ 
+ fail() {   # fail <what>
++  sleep 2 & wait $!   # a shutdown that takes WindowServer away sends TERM at the same moment: let it speak first
++  trap '' TERM   # the state below is written completely or not at all
+   say "FAILED: $1"
+   if on_trial; then
+     drop_trial "$1"; rm -f "$PENDING"   # mode and confirmed stay: the next start is plain and arms the one after it
+   else
+-    date > "$OFF"; rm -f "$PENDING" "$G/confirmed"; echo apps > "$G/mode"
++    date > "$OFF"; rm -f "$PENDING" "$PENDING.cut" "$G/confirmed"; echo apps > "$G/mode"
+   fi
+   allow_probe
+   nvram -d phxfb-boot 2>/dev/null
+   result FAIL "$1"
++  trap - TERM
+   if [ "$FBON" = 1 ]; then
+     sysctl -w debug.phxagdc=0 >/dev/null 2>&1
+     # Three times on this machine a restart that followed a firmware-variable write within a minute, with this
+@@ -299,9 +332,9 @@
+   WS0="$(ls "$DIAG" 2>/dev/null | grep -c '^WindowServer[-_]')"
+   release_fb
+   say "armed and released; agdc $(sysctl -n debug.phxagdc 2>/dev/null)"
+-  w=0
++  w=0; STEP="WindowServer watch"
+   while [ "$w" -lt "${YOGA_GPU_WATCH:-30}" ]; do
+-    sleep 5; w=$((w + 5))
++    sleep 5 & wait $!; w=$((w + 5))   # so that TERM is answered at once
+     D=$(( $(ls "$DIAG" 2>/dev/null | grep -c '^WindowServer[-_]') - WS0 ))
+     [ "$D" -ge 3 ] && fail "WindowServer crashed $D times on the GPU"
+   done
+@@ -319,7 +352,7 @@
+   result OK "apps: GPU up and handed to PhxAccel, allow-list $AMODE, bring-up $BRINGUP_SECS s"
+ fi
+ if [ -e "$TRIAL" ]; then rm -f "$TRIAL"; say "GPU idle fix: trial start passed"; fi
+-rm -f "$PENDING"; sync
++rm -f "$PENDING" "$PENDING.cut"; sync
+ 
+ # ---- v5: did the command processor go idle after bring-up? (GRBM_STATUS bit 31, read by mesboot 200 ms after its test)
+ GRBM="$(sed -n 's/^gfx: lnxcp .* 200 ms later grbm=\(0x[0-9a-f]*\) .*/\1/p' "$BLOG" | tail -1)"
+@@ -335,26 +368,29 @@
+ # ---- v6: CPU power management
+ cppc_mhz() {   # median MHz of the loaded big cores (highest perf >= 170)
+   local n i end tab; n="$(sysctl -n hw.activecpu 2>/dev/null)"; case "$n" in ''|*[!0-9]*|0) n=16 ;; esac
+-  end=$((SECONDS + 4))
++  end=$((SECONDS + ${YOGA_GPU_LOAD:-4}))
+   for ((i = 0; i < n; i++)); do ( while [ $SECONDS -lt $end ]; do :; done ) & done
+   sleep 1; sysctl -n debug.phxcppc >/dev/null 2>&1; sleep 1.5; tab="$(sysctl -n debug.phxcppc 2>/dev/null)"; wait
+   printf '%s\n' "$tab" | perl -ne 'push @b, $2 if /^c\d+ .* hi=(\d+) .* mhz=(\d+) .* c0=([\d.]+)%/ && $1 >= 170 && $3 >= 50; END { @b = sort { $a <=> $b } @b; print @b ? $b[$#b / 2] : 0 }'
+ }
++load_test() { cppc_mhz > "$G/cppc-mhz" & wait $!; TESTED="$(cat "$G/cppc-mhz")"; rm -f "$G/cppc-mhz"; }   # TERM is answered at once
++STEP="CPU power management"
++cut_short "$G/cppc-pending" && say "CPU power management: the last start was shut down during this step: trying again"
+ if [ -e "$G/cppc-pending" ]; then
+-  mv -f "$G/cppc-on" "$G/cppc-on.failed" 2>/dev/null; rm -f "$G/cppc-pending"
++  mv -f "$G/cppc-on" "$G/cppc-on.failed" 2>/dev/null; rm -f "$G/cppc-pending" "$G/cppc-pending.cut"
+   say "CPU power management: the last start did not get through this step; switched off"
+ elif [ -e "$G/cppc-on" ]; then
+-  date > "$G/cppc-pending"; sync
++  printf '%s\n' "$BOOT_SEC" > "$G/cppc-pending"; sync
+   if sysctl -w debug.phxcppc_mhz=-1 >/dev/null 2>&1 && sysctl -w debug.phxcppc_epp=128 >/dev/null 2>&1 && sysctl -w debug.phxcppc_enable=1 >/dev/null 2>&1; then
+-    sleep 1; MHZ="$(cppc_mhz)"
++    sleep 1; load_test; MHZ="$TESTED"
+     if [ "${MHZ:-0}" -ge 2000 ]; then say "CPU power management: on (big cores $MHZ MHz under load)"
+     else
+-      sysctl -w debug.phxcppc_mhz=0 >/dev/null 2>&1; sleep 1; M2="$(cppc_mhz)"
++      sysctl -w debug.phxcppc_mhz=0 >/dev/null 2>&1; sleep 1; load_test; M2="$TESTED"
+       say "CPU power management: only $MHZ MHz under load, asked for full speed instead: $M2 MHz"
+       if [ "${M2:-0}" -lt 2000 ]; then mv -f "$G/cppc-on" "$G/cppc-on.failed"; say "CPU power management: still slow; switched off from the next start"; fi
+     fi
+   else say "CPU power management: the driver refused the settings"; fi
+-  rm -f "$G/cppc-pending"; sync
++  rm -f "$G/cppc-pending" "$G/cppc-pending.cut"; sync
+ fi
+ 
+ # ---- v7: video engine
+@@ -372,16 +408,18 @@
+   "$t" vcn adopt "$f" >> "$l" 2>&1 || { VWHY="the driver did not accept it"; "$t" vcn down >> "$l" 2>&1; return 1; }
+   kprop phx-vcn | grep -qx 1 || { VWHY="the driver does not show it"; return 1; }
+ }
++STEP="video engine"
++cut_short "$G/vcn-pending" && say "video engine: the last start was shut down during this step: trying again"
+ if [ -e "$G/vcn-pending" ]; then
+-  mv -f "$G/vcn-on" "$G/vcn-on.failed" 2>/dev/null; rm -f "$G/vcn-pending"; sync
++  mv -f "$G/vcn-on" "$G/vcn-on.failed" 2>/dev/null; rm -f "$G/vcn-pending" "$G/vcn-pending.cut"; sync
+   say "video engine: the last start did not get through this step; switched off"
+ elif [ -e "$G/vcn-on" ]; then
+-  trap 'rm -f "$G/vcn-pending"; sync; exit 0' TERM   # an ordinary shutdown during the wait is not a failure
+-  date > "$G/vcn-pending"; sync; VWHY=""
++  printf '%s\n' "$BOOT_SEC" > "$G/vcn-pending"; sync; VWHY=""
+   if video_engine; then say "video engine: on"; sleep 20 & wait $!
+   else mv -f "$G/vcn-on" "$G/vcn-on.failed"; say "video engine: $VWHY; switched off from now on"; fi
+-  rm -f "$G/vcn-pending"; sync; trap - TERM
++  rm -f "$G/vcn-pending" "$G/vcn-pending.cut"; sync
+ fi
++trap - TERM
+ say "done"
+ 
+ # ---- 4. with WindowServer on the GPU: restart if it hangs (as upstream); three in an hour disarm it
