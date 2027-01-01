@@ -1,0 +1,53 @@
+diff --git a/kernel/PhxAccel/accel/phxfb.cpp b/kernel/PhxAccel/accel/phxfb.cpp
+index e927e8c..d4374a8 100644
+--- a/kernel/PhxAccel/accel/phxfb.cpp
++++ b/kernel/PhxAccel/accel/phxfb.cpp
+@@ -830,18 +830,23 @@ static bool consumeOptionalBootArming()
+     if (!opts) return false;
+     OSObject *o = opts->copyProperty("phxfb-boot");
+     const bool armed = o != nullptr;
++    bool synced = false;
+     bool stuck = false;
+     OSSafeReleaseNULL(o);
+     if (armed) {
+         opts->removeProperty("phxfb-boot");
+-        if (OSString *why = OSString::withCString("phxfb")) { opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why); why->release(); }
++        if (OSString *why = OSString::withCString("phxfb")) {
++            synced = opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why);
++            why->release();
++        }
+         o = opts->copyProperty("phxfb-boot");
+         stuck = o != nullptr;
+-        PFBLOG("NVRAM phxfb-boot consumed (%s)", stuck ? "still set (non-writable NVRAM)" : "removed and committed");
++        PFBLOG("phxfb-boot removal: sync request %s, key %s",
++               synced ? "accepted" : "failed", stuck ? "still set" : "absent");
+         OSSafeReleaseNULL(o);
+     }
+     opts->release();
+-    return armed;
++    return armed && synced && !stuck;
+ }
+ 
+ static bool verifyConsoleBarCandidate(IODeviceMemory *barMem, uint32_t barIdx, uint64_t barOff,
+@@ -933,7 +938,7 @@ bool PhxAMDFB::start(IOService *provider)
+         return false;
+     }
+     if (!consumeOptionalBootArming()) {
+-        PFBLOG("not armed (nvram phxfb-boot is not set): leaving the firmware framebuffer");
++        PFBLOG("not armed or could not consume phxfb-boot: leaving the firmware framebuffer");
+         return false;
+     }
+     fPCI = OSDynamicCast(IOPCIDevice, provider);
+diff --git a/kernel/StrixAMDFB/Info.plist b/kernel/StrixAMDFB/Info.plist
+index b6620f3..0a16525 100644
+--- a/kernel/StrixAMDFB/Info.plist
++++ b/kernel/StrixAMDFB/Info.plist
+@@ -40,7 +40,7 @@
+ 			<key>IOMatchCategory</key>
+ 			<string>IOFramebuffer</string>
+ 			<key>IOPCIPrimaryMatch</key>
+-			<string>0x19001002 0x150E1002 0x11141002</string>
++			<string>0x19001002 0x150E1002</string>
+ 			<key>IOProbeScore</key>
+ 			<integer>70000</integer>
+ 			<key>IOProviderClass</key>

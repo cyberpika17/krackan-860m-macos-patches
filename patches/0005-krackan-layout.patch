@@ -1,0 +1,96 @@
+diff --git a/kernel/PhxBringup/PhxBringup.cpp b/kernel/PhxBringup/PhxBringup.cpp
+index 93eb4ea..62149e7 100644
+--- a/kernel/PhxBringup/PhxBringup.cpp
++++ b/kernel/PhxBringup/PhxBringup.cpp
+@@ -639,8 +639,7 @@ struct PhxGfxRbFrame {
+ } __attribute__((packed));
+ static_assert(sizeof(PhxGfxRbFrame) == 64, "PhxGfxRbFrame must be 64 B");
+ 
+-// GB_ADDR_CONFIG and the GC version come from the chip profile (src/amd/rdna3_chip.h): Mesa's canned "phoenix" or
+-// "strix1" table values.
++// Krackan uses the powered GPU's GB_ADDR_CONFIG. Other chips keep their profile values.
+ 
+ // Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
+ // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
+@@ -716,6 +715,7 @@ public:
+     // user BOs are then mapped into the VMID 8 page table and SUBMIT writes INDIRECT_BUFFERs into the queue's ring.
+     IOReturn adoptQueue(const uint64_t in[6]);
+     IOReturn claimAccel();
++    uint32_t sampledGb() const { return __atomic_load_n(&krackanGb, __ATOMIC_ACQUIRE); }
+     bool gpuReady() const {
+         return __atomic_load_n(&gq[0].ready, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gq[1].ready, __ATOMIC_ACQUIRE) ||
+@@ -800,6 +800,8 @@ public:
+                                   void *param3, void *param4) override;
+ 
+ private:
++    uint32_t krackanGb{0};
++    bool sampleKrackanGbLocked();
+     uint32_t rreg(uint32_t reg) const;
+     void wreg(uint32_t reg, uint32_t value) const;
+     uint32_t smuPoll() const;
+@@ -2242,6 +2244,26 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
+     return SYSCTL_OUT(req, outBuf, static_cast<size_t>(outLen) + 1u);
+ }
+ 
++// Only during privileged queue handoff, after bring-up. Do not touch powered-down
++// MMIO from QueryInfo. Never let a second queue or resume change an active layout.
++bool PhxBringup::sampleKrackanGbLocked() {
++    if (!chip)
++        return false;
++    if (chip->id != RDNA3_CHIP_KRACKAN)
++        return true;
++    constexpr uint32_t reg = 0x263e; // GC 11.5: 0x1260 + 0x13de, as in phxwake_fast
++    if (!mmioBase || !mmio || mmio->getLength() < (reg + 1u) * 4u)
++        return false;
++    const uint32_t gb = rreg(reg);
++    const uint32_t previous = sampledGb();
++    if ((gb != 0x142u && gb != 0x242u) || (previous && previous != gb)) {
++        IOLog("PhxBringup: refusing Krackan GB_ADDR_CONFIG 0x%x (previous 0x%x)\n", gb, previous);
++        return false;
++    }
++    __atomic_store_n(&krackanGb, gb, __ATOMIC_RELEASE);
++    return true;
++}
++
+ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+     if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !gpuLock)
+         return kIOReturnNotReady;
+@@ -2255,6 +2277,10 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+     if ((qi == 1 && suspended) || (!suspended && wakeWbinvdPending))
+         runWakeWbinvd();
+     IOLockLock(gpuLock);
++    if (!sampleKrackanGbLocked()) {
++        IOLockUnlock(gpuLock);
++        return kIOReturnNotReady;
++    }
+     GpuQueue &q = gq[qi];
+     __atomic_store_n(&q.ready, false, __ATOMIC_RELEASE);
+     const uint32_t savedGen = __atomic_load_n(&q.gen, __ATOMIC_RELAXED);
+@@ -5740,7 +5766,13 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
+         inf.reserved[0] = owner->vcnFirmware();
+     }
+     inf.vmid = PHXN_VMID;
+-    inf.gb_addr_config = owner->chipProfile()->gb_addr_config;
++    if (owner->chipProfile()->id == RDNA3_CHIP_KRACKAN) {
++        inf.gb_addr_config = owner->sampledGb();
++        if (inf.gb_addr_config)
++            inf.flags |= PHXN_INFO_GB_SAMPLED;
++    } else {
++        inf.gb_addr_config = owner->chipProfile()->gb_addr_config;
++    }
+     inf.gc_version = owner->chipProfile()->gc_version;
+     inf.ring_size_dw = 4096;
+     inf.max_ibs = PHXN_MAX_IBS;
+diff --git a/kernel/PhxBringup/PhxNativeABI.h b/kernel/PhxBringup/PhxNativeABI.h
+index b95db0a..017bb16 100644
+--- a/kernel/PhxBringup/PhxNativeABI.h
++++ b/kernel/PhxBringup/PhxNativeABI.h
+@@ -211,6 +211,7 @@ struct phx_hdmi_mode_req {
+ #define PHXN_INFO_HUNG         (1u << 0)
+ #define PHXN_INFO_S1B_POSITIVE (1u << 1)
+ #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
++#define PHXN_INFO_GB_SAMPLED   (1u << 4)   /* Krackan: GB_ADDR_CONFIG read at queue adoption */
+ #define PHXN_INFO_VCN          (1u << 3)   /* build 42: VCN 4.0.5 adopted; reserved[0] = its firmware version */
+ 
+ /* BoCreate scalar out [3] */

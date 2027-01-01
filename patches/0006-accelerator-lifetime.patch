@@ -1,0 +1,198 @@
+diff --git a/kernel/PhxAccel/accel/nvrm-accel.cpp b/kernel/PhxAccel/accel/nvrm-accel.cpp
+index e7cdf9a..6a9a7f9 100644
+--- a/kernel/PhxAccel/accel/nvrm-accel.cpp
++++ b/kernel/PhxAccel/accel/nvrm-accel.cpp
+@@ -137,7 +137,8 @@ public:
+         const unsigned long long len = map ? ((IOAccelMemoryMap *)map)->getLength() : 0;
+         const unsigned long long align = map ? *(const volatile unsigned long long *)((const unsigned char *)map + 0x80) : 0;
+         unsigned long long got = nvAccelGpuVaAlloc((IOAccelMemoryMap *)map, len, align);
+-        if (!got && fAllocLogged < 12)
++        if (!got && __atomic_load_n(&fAllocLogged, __ATOMIC_RELAXED) < 12 &&
++            __atomic_fetch_add(&fAllocLogged, 1u, __ATOMIC_RELAXED) < 12)
+             ALOG("NVTask::allocate: RM refused %llu bytes (align %llu) -- no GPU address", len, align);
+         return got;
+     }
+@@ -531,7 +532,7 @@ public:
+     IOReturn newNativeProxy(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+         if (!fNative) {
+             OSDictionary *m = serviceMatching("PhxBringup");
+-            if (m) fNative = waitForMatchingService(m, 100ULL * 1000 * 1000);   // retained, like fNVRM
++            if (m) { fNative = waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }   // retained, like fNVRM; the dictionary is ours
+         }
+         if (!fNative) return kIOReturnNotAttached;
+         IOService *carrier = nullptr;
+@@ -1186,6 +1187,7 @@ static void nvIopEnsureHead1DefaultBpc(void)
+     __atomic_compare_exchange_n(&gIopScanBpc[1], &expectedBpc, 8, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+ }
+ static SInt64 gCntIop10 = 0;  // debug.nvaccel_iop_10bit_frames
++static SInt64 gCntIopFmtL10r, gCntIopFmtOther;   // debug.nvaccel_iop_fmt_l10r / _fmt_other: surface frames by the layout WindowServer sent
+ static SInt64 gCntIopScanDeferred = 0; // debug.nvaccel_iop_scan_deferred: format switches synced after SDMA flip
+ static SInt64 gCnt2DBlitUnsup = 0;
+ static bool nvIopSupports10Bit(IOService *fb, unsigned head_idx)
+@@ -1420,6 +1422,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         // WindowServer moves the display surface to 10-bit 'l10r' (ARGB2101010) once colour management is up; the panel
+         // is 8-bit XRGB, so those frames are narrowed while copied
+         l10r = fmt == 0x6C313072u;
++        OSAddAtomic64(1, l10r ? &gCntIopFmtL10r : &gCntIopFmtOther);
+         if (fmt != 0x42475241u && !l10r) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA or l10r", s->getSurfaceID(), fmt);
+         const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+         if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
+@@ -1620,15 +1623,21 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
+     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
+     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
++    // Outside the initial diagnostic lines we only need to know whether ANY
++    // sampled pixel differs. Avoid the remaining uncached reads once it does.
++    const bool logSamples = (n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12;
+     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
+-    for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
++    for (unsigned i = 0; i < 8 && (logSamples || !varied); i++) for (unsigned j = 0; j < 8; j++) {
+         unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
+         const unsigned v = src[(unsigned long)((h * (2 * i + 1)) / 16) * spr + sx] & 0xffffffu;
+         if (v) nz++;
+-        if (v != first) varied++;
++        if (v != first) {
++            varied++;
++            if (!logSamples) break;
++        }
+     }
+     if (!varied) OSAddAtomic64(1, &gCntIopBlank);
+-    if ((n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12) {
++    if (logSamples) {
+         OSIncrementAtomic(&gIopK6Logs);
+         ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
+              fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied);
+@@ -1716,6 +1725,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scan_bpc, CTLFLAG_RD | CTLFLAG_LOCKED,
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scan_bpc_h1, CTLFLAG_RD | CTLFLAG_LOCKED, &gIopScanBpc[1], 0, "bits per component head 1 accepted for scan-out");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_10bit_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntIop10, "frames scanned out at 10 bit");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_scan_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntIopScanDeferred, "scan-out format switches deferred until SDMA flip");
++SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_fmt_l10r, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntIopFmtL10r, "surface frames that came as 10-bit l10r");
++SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_fmt_other, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntIopFmtOther, "surface frames that came in another layout (BGRA; anything else is refused and counted in iop_fail too)");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_2d_blit_unsup, CTLFLAG_RD | CTLFLAG_LOCKED, &gCnt2DBlitUnsup, "NV2DContext selector 0x102 blit calls rejected with kIOReturnUnsupported");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_gpucopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopGpuCopy, 0, "1 = SDMA copies frames into a second buffer and the display flips (PhxBringup 36), 0 = the CPU");
+ NVACCEL_CNT(nvaccel_iop_gpu_copies,   gCntIopGpuCopies,   "frames the GPU copied into the scan-out");
+@@ -1902,6 +1913,7 @@ static void nvaccelInstallSysctl(void)
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scan_bpc_h1);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_10bit_frames);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scan_deferred);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_fmt_l10r);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_fmt_other);
+     sysctl_register_oid(&sysctl__debug_nvaccel_2d_blit_unsup);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
+@@ -2546,7 +2558,6 @@ struct NVSdmaAsync {
+     volatile uint64_t finishGen;
+     volatile uint64_t needGen;
+     volatile SInt32 curTxnOverlap;
+-    volatile SInt32 inCallback;
+ };
+ static NVSdmaAsync gSdmaAs[kNvMaxFB];
+ static IOLock *gSdmaAsLock;
+@@ -2554,14 +2565,14 @@ static IOLock *gSdmaAsLock;
+ static bool nvAccelSdmaAsyncBusy(const void *pipe)
+ {
+     for (unsigned h = 0; h < kNvMaxFB; h++)
+-        if (gSdmaAs[h].pipe == pipe && __atomic_load_n(&gSdmaAs[h].busy, __ATOMIC_ACQUIRE)) return true;
++        if (__atomic_load_n(&gSdmaAs[h].pipe, __ATOMIC_ACQUIRE) == pipe && __atomic_load_n(&gSdmaAs[h].busy, __ATOMIC_ACQUIRE)) return true;
+     return false;
+ }
+ static bool nvAccelSdmaOverlapBlocked(const void *pipe, bool *isOverlapOut)
+ {
+     for (unsigned h = 0; h < kNvMaxFB; h++) {
+         NVSdmaAsync *e = &gSdmaAs[h];
+-        if (e->pipe == pipe && __atomic_load_n(&e->curTxnOverlap, __ATOMIC_ACQUIRE)) {
++        if (__atomic_load_n(&e->pipe, __ATOMIC_ACQUIRE) == pipe && __atomic_load_n(&e->curTxnOverlap, __ATOMIC_ACQUIRE)) {
+             if (isOverlapOut) *isOverlapOut = true;
+             const uint64_t need = __atomic_load_n(&e->needGen, __ATOMIC_ACQUIRE);
+             const uint64_t fin = __atomic_load_n(&e->finishGen, __ATOMIC_ACQUIRE);
+@@ -2574,7 +2585,7 @@ static bool nvAccelSdmaOverlapBlocked(const void *pipe, bool *isOverlapOut)
+ static void nvAccelSdmaOverlapClear(const void *pipe)
+ {
+     for (unsigned h = 0; h < kNvMaxFB; h++) {
+-        if (gSdmaAs[h].pipe == pipe)
++        if (__atomic_load_n(&gSdmaAs[h].pipe, __ATOMIC_ACQUIRE) == pipe)
+             __atomic_store_n(&gSdmaAs[h].curTxnOverlap, 0, __ATOMIC_RELEASE);
+     }
+ }
+@@ -2597,26 +2608,24 @@ static void nvAccelSdmaAsyncDrainHead(unsigned head)
+         IOLockUnlock(gSdmaAsLock);
+     }
+ }
++// The worker owns a reference through the final callback. free() cannot
++// race a pending signal, and need not wait for the worker on its own stack.
+ static void nvAccelSdmaAsyncDrainPipe(const void *pipe)
+ {
++    if (!gSdmaAsLock) return;
++    IOLockLock(gSdmaAsLock);
+     for (unsigned h = 0; h < kNvMaxFB; h++) {
+-        if (gSdmaAs[h].pipe == pipe) {
+-            nvAccelSdmaAsyncDrainHead(h);
+-            uint64_t end = 0;
+-            clock_interval_to_deadline(50, kMillisecondScale, &end);
+-            while (__atomic_load_n(&gSdmaAs[h].inCallback, __ATOMIC_ACQUIRE) && mach_absolute_time() < end)
+-                IOSleep(1);
+-            if (gSdmaAsLock) IOLockLock(gSdmaAsLock);
+-            if (!__atomic_load_n(&gSdmaAs[h].busy, __ATOMIC_ACQUIRE) && gSdmaAs[h].pipe == pipe)
+-                gSdmaAs[h].pipe = nullptr;
+-            if (gSdmaAsLock) IOLockUnlock(gSdmaAsLock);
++        if (__atomic_load_n(&gSdmaAs[h].pipe, __ATOMIC_ACQUIRE) == pipe) {
++            __atomic_store_n(&gSdmaAs[h].pipe, nullptr, __ATOMIC_RELEASE);
++            gSdmaAs[h].fb = nullptr;
+         }
+     }
++    IOLockUnlock(gSdmaAsLock);
+ }
+ static uint64_t nvAccelSdmaAsyncTakeDone(const void *pipe)
+ {
+     for (unsigned h = 0; h < kNvMaxFB; h++)
+-        if (gSdmaAs[h].pipe == pipe) {
++        if (__atomic_load_n(&gSdmaAs[h].pipe, __ATOMIC_ACQUIRE) == pipe) {
+             const uint64_t d = __atomic_exchange_n(&gSdmaAs[h].doneSeq, 0, __ATOMIC_ACQ_REL);
+             if (d) return d;
+         }
+@@ -2685,7 +2694,6 @@ static void nvAccelSdmaWorkerEntry(void *p0, wait_result_t)
+         void *sigPipe = nullptr;
+         IOLockLock(gSdmaAsLock);
+         sigPipe = e->pipe;
+-        __atomic_store_n(&e->inCallback, 1, __ATOMIC_RELEASE);
+         queued = e->nextMd; e->nextMd = nullptr;
+         if (queued) {
+             fb = e->fb;
+@@ -2701,8 +2709,11 @@ static void nvAccelSdmaWorkerEntry(void *p0, wait_result_t)
+         IOLockUnlock(gSdmaAsLock);
+         if (sigPipe)
+             _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(sigPipe, nullptr);
+-        __atomic_store_n(&e->inCallback, 0, __ATOMIC_RELEASE);
+         if (queued) { md = queued; goto again; }
++        // A new batch may already own e. Release only this batch's snapshots,
++        // outside the lock, after the last interrupt (which can re-enter).
++        static_cast<NVDisplayPipe *>(sigPipe)->release();
++        fb->release();
+     }
+ }
+ 
+@@ -2772,7 +2783,11 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
+         }
+         const uint64_t newGen = ++e->submitGen;
+         md->retain();
+-        e->pipe = pipe; e->fb = fb; e->md = md;
++        // One pair of references per idle-to-busy transition, shared with nextMd.
++        static_cast<NVDisplayPipe *>(pipe)->retain();
++        fb->retain();
++        __atomic_store_n(&e->pipe, pipe, __ATOMIC_RELEASE);
++        e->fb = fb; e->md = md;
+         e->w = w; e->h = h; e->pitch = pitch; e->t0 = nowAbs;
+         e->startSeq = vblSeq; e->wsPid = wsPid; e->seqFlags = seqFlags; e->targetSeq = targetSeq; e->gen = newGen;
+         __atomic_store_n(&e->doneSeq, 0, __ATOMIC_RELEASE);
+@@ -2823,7 +2838,11 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
+     }
+     const uint64_t newGen = ++e->submitGen;
+     md->retain();
+-    e->pipe = pipe; e->fb = fb; e->md = md;
++    // One pair of references per idle-to-busy transition, shared with nextMd.
++    static_cast<NVDisplayPipe *>(pipe)->retain();
++    fb->retain();
++    __atomic_store_n(&e->pipe, pipe, __ATOMIC_RELEASE);
++    e->fb = fb; e->md = md;
+     e->w = w; e->h = h; e->pitch = pitch; e->t0 = nowAbs;
+     e->startSeq = vblSeq; e->wsPid = wsPid; e->seqFlags = seqFlags; e->targetSeq = targetSeq; e->gen = newGen;
+     __atomic_store_n(&e->doneSeq, 0, __ATOMIC_RELEASE);

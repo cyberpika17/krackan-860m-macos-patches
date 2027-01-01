@@ -1,0 +1,148 @@
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+index f325790..98b2ceb 100644
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -197,6 +197,7 @@ struct n48n_info {                 /* 192 B */
+  * with this flag set, reserved[0] holds the VCN firmware version (amdgpu's AMDGPU_INFO_FW_VCN value) instead of the
+  * diagnostic write counter below. */
+ #define N48N_INFO_VCN           (1u << 3)
++#define N48N_INFO_GB_SAMPLED    (1u << 4) /* PhxBringup: Krackan queue handoff */
+ /* ABI 1.10 (kext 0.0.640): n48n_info.reserved[] words (an older kext leaves them 0, which reads as "no budget reported").
+  *   reserved[0],[1] = native write counter (diagnostic)   reserved[2] = ABI minor (1.1)
+  *   reserved[3] = N48N_BUDGET_* flags
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 476b6b2..08ae6f2 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -60,6 +60,8 @@ struct amdgpu_bo {
+ struct acd_core {
+    int refcount;
+    uint32_t minor; /* ABI minor the kernel reported */
++   const struct amdgpu_device *profile;
++   uint32_t krackan_gb; /* immutable after successful handshake, shared by all opens */
+    bool shared; /* the process-wide core (false: the private HOST_BO stand-in core) */
+    struct acd_kext *kext; /* NULL in the HOST_BO stand-in */
+    struct amdgpu_va_manager *va_mgr;
+@@ -90,10 +92,9 @@ static const struct amdgpu_device *
+ find_canned(const char *name);
+ 
+ /* Canned device selection: RADV_DARWIN_CANNED names an amdgpu_devices[] entry, default ACD_DEFAULT_CANNED:
+- * "phoenix" (Radeon 780M / gfx1103 / GC 11.0.1) unless the build sets "strix1" (Radeon 880M/890M / gfx1150 /
+- * GC 11.5.0). The values that used to be gfx1201 constants come from it. */
++ * "krackan1" for this 860M build. Other targets can still select their own profile. */
+ #ifndef ACD_DEFAULT_CANNED
+-#define ACD_DEFAULT_CANNED "phoenix"
++#define ACD_DEFAULT_CANNED "krackan1"
+ #endif
+ const struct amdgpu_device *
+ acd_canned_device(void)
+@@ -115,6 +116,8 @@ acd_canned_gb_addr_config(const struct amdgpu_device *d)
+ uint32_t
+ acd_canned_gc_version(const struct amdgpu_device *d)
+ {
++   if (!strcmp(d->name, "krackan1"))
++      return 0x0b0502u;
+    switch (d->dev.family) {
+    case AMDGPU_FAMILY_GC_11_0_1: return (11u << 16) | (0u << 8) | 1u;
+    case AMDGPU_FAMILY_GC_11_5_0: return (11u << 16) | (5u << 8) | 0u;
+@@ -153,7 +156,7 @@ env_is_1(const char *name)
+ 
+ /* Hello, live checks and the info snapshot; every failure is one clear stderr line. */
+ static int
+-acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned, uint32_t *minor_out)
++acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned, struct acd_core *core)
+ {
+    struct acd_hello h;
+    int r = acd_kext_hello(kext, &h);
+@@ -163,7 +166,7 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+               r, strerror(-r));
+       return r < 0 ? r : -ENODEV;
+    }
+-   *minor_out = h.minor;
++   core->minor = h.minor;
+    if (h.abi != N48N_ABI_VERSION) {
+       fprintf(stderr, "radv-darwin: kext ABI %u != Mesa ABI %u\n", h.abi, N48N_ABI_VERSION);
+       return -ENODEV;
+@@ -183,14 +186,27 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+     * (n48n_info.gb_addr_config); ReadRegs is root-only and refused for a user-application (G4 APP) session, so it is
+     * only the fallback for a kernel that left the field 0. */
+    uint32_t gb = info.gb_addr_config;
+-   if (!gb) {
++   const bool krackan = !strcmp(canned->name, "krackan1");
++   if (!gb && !krackan) {
+       r = acd_kext_read_regs(kext, ACD_GB_ADDR_CONFIG_REG, 1, &gb);
+       if (r) {
+          fprintf(stderr, "radv-darwin: ReadRegs(GB_ADDR_CONFIG) failed: %d\n", r);
+          return r;
+       }
+    }
+-   if (gb != acd_canned_gb_addr_config(canned) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
++   if (krackan) {
++      /* Old QueryInfo returns a profile constant, even for the unmodified 0x242
++       * Strix template. Keep the original Yoga path, but require a real sample
++       * before using a different layout. Never override an unknown layout. */
++      if (canned->dev.device_id != 0x1114 || info.gc_version != 0x0b0502u ||
++          (gb != 0x142u && !(gb == 0x242u && (info.flags & N48N_INFO_GB_SAMPLED)))) {
++         fprintf(stderr, "radv-darwin: unsupported krackan1 GC 0x%x GB_ADDR_CONFIG 0x%x "
++                         "(sampled=%u); check PhxBringup build and queue adoption\n",
++                 info.gc_version, gb, !!(info.flags & N48N_INFO_GB_SAMPLED));
++         return -ENODEV;
++      }
++      core->krackan_gb = gb;
++   } else if (gb != acd_canned_gb_addr_config(canned) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+       fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
+                       "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
+               gb, canned->name, acd_canned_gb_addr_config(canned));
+@@ -239,11 +255,12 @@ acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_cor
+       return -ENOMEM;
+    pthread_mutex_init(&c->bo_lock, NULL);
+    c->refcount = 1;
++   c->profile = canned;
+ 
+    if (!host_bo) {
+       int r = acd_kext_open(&c->kext);
+       if (r == 0)
+-         r = acd_native_handshake(c->kext, canned, &c->minor);
++         r = acd_native_handshake(c->kext, canned, c);
+       if (r) {
+          acd_kext_destroy(c->kext);
+          pthread_mutex_destroy(&c->bo_lock);
+@@ -308,7 +325,9 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
+       r = acd_core_create(dev->canned, true, &dev->core); /* private, no kext */
+    } else {
+       pthread_mutex_lock(&g_core_lock);
+-      if (g_core) {
++      if (g_core && g_core->profile != dev->canned) {
++         r = -ENODEV; /* the shared core was validated against another device */
++      } else if (g_core) {
+          g_core->refcount++;
+          dev->core = g_core;
+       } else {
+@@ -415,7 +434,7 @@ acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_
+ 
+ static void
+ info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, uint32_t instance,
+-                  uint32_t *vals)
++                  uint32_t *vals, uint32_t krackan_gb)
+ {
+    for (uint32_t i = 0; i < count; i++) {
+       bool found = false;
+@@ -423,7 +442,8 @@ info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, u
+       for (uint32_t j = 0; j < d->mmr_reg_count; j++) {
+          const uint32_t *triple = &d->mmr_regs[j * 3];
+          if (triple[0] == reg + i && triple[1] == instance) {
+-            val = triple[2];
++            /* ac_drm_read_mm_registers feeds this value to surface layout. */
++            val = krackan_gb && triple[0] == ACD_GB_ADDR_CONFIG_REG ? krackan_gb : triple[2];
+             found = true;
+             break;
+          }
+@@ -567,7 +587,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+       return 0;
+    case AMDGPU_INFO_READ_MMR_REG:
+       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+-                        info->read_mmr_reg.instance, out);
++                        info->read_mmr_reg.instance, out, dev->core->krackan_gb);
+       return 0;
+    case AMDGPU_INFO_DEV_INFO: {
+       struct drm_amdgpu_info_device *di = out;

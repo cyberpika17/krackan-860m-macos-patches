@@ -1,0 +1,25 @@
+diff --git a/kernel/PhxAccel/accel/nvrm-accel.cpp b/kernel/PhxAccel/accel/nvrm-accel.cpp
+index 6a9a7f9..e06974a 100644
+--- a/kernel/PhxAccel/accel/nvrm-accel.cpp
++++ b/kernel/PhxAccel/accel/nvrm-accel.cpp
+@@ -1576,9 +1576,19 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         }
+     }
+     if (pass10 && gIopScanBpc[head] == 10) OSAddAtomic64(1, &gCntIop10);
+-    for (unsigned y = 0; !gpuCopied && y < h; y++) {
++    // Amortize the XMM save/restore across contiguous rows only. Bound
++    // each run to 8 rows. Keep the old path for tails and unequal strides.
++    const bool batchRows = sse && words >= 16 && !(words & 15u) && spr == dpr;
++    for (unsigned y = 0; !gpuCopied && y < h; ) {
+         const volatile unsigned int *sp = src + (unsigned long)y * spr;
+         volatile unsigned int *dp = d + (unsigned long)y * dpr;
++        if (batchRows) {
++            const unsigned rows = h - y < 8u ? h - y : 8u;
++            nvIopRowSSE((const void *)sp, (void *)(uintptr_t)dp, (unsigned long)words * 4 * rows, l10r);
++            y += rows;
++            continue;
++        }
++        ++y;
+         unsigned x = 0;
+         if (sse && words >= 16) {
+             x = words & ~15u;   // 64-byte steps; the rest of the row takes the paths below
