@@ -2,6 +2,7 @@
 // Stub the registry and MMIO, keeping the patched code and wire format.
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include "common/include/rdna3_chip.h"
 #include "kernel/PhxBringup/PhxNativeABI.h"
@@ -12,7 +13,14 @@ static_assert(PHXN_INFO_GB_SAMPLED == N48N_INFO_GB_SAMPLED);
 static_assert(PHXN_INFO_VCN == N48N_INFO_VCN);
 
 #define IOLog(...) ((void)0)
-#define PFBLOG(...) ((void)0)
+// Keep the driver's log lines: start-up scripts search for the original wording.
+static char logged[512];
+#define PFBLOG(...) snprintf(logged + strlen(logged), sizeof(logged) - strlen(logged), __VA_ARGS__)
+static bool said(const char *text) {
+    const bool found = strstr(logged, text);
+    logged[0] = 0;
+    return found;
+}
 #define OSSafeReleaseNULL(o) do { delete (o); (o) = nullptr; } while (0)
 static int gIODTPlane;
 struct OSObject {};
@@ -47,12 +55,11 @@ struct PhxBringup {
     Map map;
     Map *mmio = &map;
     bool mmioBase = true;
-    unsigned value = 0, reads = 0;
+    unsigned value = 0, reads = 0, flip = 0; // flip: bits that differ on every second read
     const rdna3_chip *chipProfile() const { return chip; }
     unsigned rreg(unsigned reg) {
         assert(reg == 0x263e && mmioBase && mmio && map.length >= 4 * (reg + 1));
-        ++reads;
-        return value;
+        return ++reads % 2 ? value : value ^ flip;
     }
     bool sampleKrackanGbLocked();
     #include "fields.inc"
@@ -71,12 +78,18 @@ int main() {
     assert(!consumeOptionalBootArming());
     options.present = true;
     assert(consumeOptionalBootArming());
+    assert(said("NVRAM phxfb-boot consumed (removed and committed)"));
     assert(!consumeOptionalBootArming()); // next boot, no reinjection
+    assert(!said("phxfb-boot"));
     options = {true, false, true};
     assert(!consumeOptionalBootArming());
+    assert(said("NVRAM phxfb-boot consumed (still set (non-writable NVRAM))"));
     options = {true, true, false};
+    assert(consumeOptionalBootArming()); // key removed: the sync result is logged, never decisive
+    assert(!options.present && said("sync request not confirmed"));
+    options = {true, false, false};
     assert(!consumeOptionalBootArming());
-    puts("PASS panel one-shot, missing key, stuck key and sync failure");
+    puts("PASS panel one-shot, missing key, stuck key refused, sync failure not decisive");
 
     PhxBringup b;
     assert(b.query().gb_addr_config == 0 && b.reads == 0);
@@ -103,10 +116,21 @@ int main() {
         assert(k.sampleKrackanGbLocked());
         auto info = k.query();
         assert(info.gb_addr_config == value && (info.flags & PHXN_INFO_GB_SAMPLED));
-        assert(k.reads == 2);
+        assert(k.reads == 4); // two reads per sample
         simulate(&info, value);
+        k.flip = 0x300; // first read matches the stored sample, the reread does not
+        assert(!k.sampleKrackanGbLocked() && k.sampledGb() == value);
+        k.flip = 0;
         k.value ^= 0x300;
         assert(!k.sampleKrackanGbLocked() && k.sampledGb() == value);
     }
+    for (unsigned value : {0x142u, 0x242u}) {
+        PhxBringup k;
+        k.value = value;
+        k.flip = 0x300; // both reads are known layouts, but they differ
+        assert(!k.sampleKrackanGbLocked() && !k.sampledGb() && k.reads == 2);
+        assert(!k.query().gb_addr_config && !(k.query().flags & PHXN_INFO_GB_SAMPLED));
+    }
+    puts("PASS two consecutive reads that differ refuse adoption");
     puts("PASS simulated queue handoff, QueryInfo, RADV handshake and layout readback");
 }

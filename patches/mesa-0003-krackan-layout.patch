@@ -11,7 +11,7 @@ index f325790..98b2ceb 100644
   *   reserved[0],[1] = native write counter (diagnostic)   reserved[2] = ABI minor (1.1)
   *   reserved[3] = N48N_BUDGET_* flags
 diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
-index 476b6b2..08ae6f2 100644
+index 476b6b2..c667ffb 100644
 --- a/src/amd/common/darwin/ac_darwin_drm.c
 +++ b/src/amd/common/darwin/ac_darwin_drm.c
 @@ -60,6 +60,8 @@ struct amdgpu_bo {
@@ -63,7 +63,7 @@ index 476b6b2..08ae6f2 100644
     if (h.abi != N48N_ABI_VERSION) {
        fprintf(stderr, "radv-darwin: kext ABI %u != Mesa ABI %u\n", h.abi, N48N_ABI_VERSION);
        return -ENODEV;
-@@ -183,14 +186,27 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+@@ -183,14 +186,33 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
      * (n48n_info.gb_addr_config); ReadRegs is root-only and refused for a user-application (G4 APP) session, so it is
      * only the fallback for a kernel that left the field 0. */
     uint32_t gb = info.gb_addr_config;
@@ -80,20 +80,26 @@ index 476b6b2..08ae6f2 100644
 +   if (krackan) {
 +      /* Old QueryInfo returns a profile constant, even for the unmodified 0x242
 +       * Strix template. Keep the original Yoga path, but require a real sample
-+       * before using a different layout. Never override an unknown layout. */
++       * or RADV_DARWIN_ALLOW_ADDRCFG=1 before using a different layout. Never
++       * override an unknown layout. */
++      const bool sampled = info.flags & N48N_INFO_GB_SAMPLED;
++      const bool allow = !sampled && env_is_1("RADV_DARWIN_ALLOW_ADDRCFG");
 +      if (canned->dev.device_id != 0x1114 || info.gc_version != 0x0b0502u ||
-+          (gb != 0x142u && !(gb == 0x242u && (info.flags & N48N_INFO_GB_SAMPLED)))) {
++          (gb != 0x142u && !(gb == 0x242u && (sampled || allow)))) {
 +         fprintf(stderr, "radv-darwin: unsupported krackan1 GC 0x%x GB_ADDR_CONFIG 0x%x "
 +                         "(sampled=%u); check PhxBringup build and queue adoption\n",
-+                 info.gc_version, gb, !!(info.flags & N48N_INFO_GB_SAMPLED));
++                 info.gc_version, gb, sampled);
 +         return -ENODEV;
 +      }
++      if (allow)
++         fprintf(stderr, "radv-darwin: warning: krackan1 GB_ADDR_CONFIG 0x%x was not sampled by the kernel; "
++                         "accepted because RADV_DARWIN_ALLOW_ADDRCFG=1\n", gb);
 +      core->krackan_gb = gb;
 +   } else if (gb != acd_canned_gb_addr_config(canned) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
        fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
                        "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
                gb, canned->name, acd_canned_gb_addr_config(canned));
-@@ -239,11 +255,12 @@ acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_cor
+@@ -239,11 +261,12 @@ acd_core_create(const struct amdgpu_device *canned, bool host_bo, struct acd_cor
        return -ENOMEM;
     pthread_mutex_init(&c->bo_lock, NULL);
     c->refcount = 1;
@@ -107,7 +113,7 @@ index 476b6b2..08ae6f2 100644
        if (r) {
           acd_kext_destroy(c->kext);
           pthread_mutex_destroy(&c->bo_lock);
-@@ -308,7 +325,9 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
+@@ -308,7 +331,9 @@ acd_device_initialize(uint32_t *drm_major, uint32_t *drm_minor, acd_device_handl
        r = acd_core_create(dev->canned, true, &dev->core); /* private, no kext */
     } else {
        pthread_mutex_lock(&g_core_lock);
@@ -118,7 +124,7 @@ index 476b6b2..08ae6f2 100644
           g_core->refcount++;
           dev->core = g_core;
        } else {
-@@ -415,7 +434,7 @@ acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_
+@@ -415,7 +440,7 @@ acd_va_range_query(acd_device_handle dev, enum amdgpu_gpu_va_range type, uint64_
  
  static void
  info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, uint32_t instance,
@@ -127,7 +133,7 @@ index 476b6b2..08ae6f2 100644
  {
     for (uint32_t i = 0; i < count; i++) {
        bool found = false;
-@@ -423,7 +442,8 @@ info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, u
+@@ -423,7 +448,8 @@ info_read_mmr_reg(const struct amdgpu_device *d, uint32_t reg, uint32_t count, u
        for (uint32_t j = 0; j < d->mmr_reg_count; j++) {
           const uint32_t *triple = &d->mmr_regs[j * 3];
           if (triple[0] == reg + i && triple[1] == instance) {
@@ -137,7 +143,7 @@ index 476b6b2..08ae6f2 100644
              found = true;
              break;
           }
-@@ -567,7 +587,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+@@ -567,7 +593,7 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
        return 0;
     case AMDGPU_INFO_READ_MMR_REG:
        info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,

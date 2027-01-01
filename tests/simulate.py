@@ -85,6 +85,8 @@ def prepare(root, krackan, cobalt):
 def build(root):
     fb = (root / "kernel/PhxAccel/accel/phxfb.cpp").read_text()
     assert fb.index('PE_parse_boot_argn("-phxfboff"') < fb.index("if (!consumeOptionalBootArming())")
+    # Wording that start-up scripts search for.
+    assert 'PFBLOG("not armed (nvram phxfb-boot is not set): leaving the firmware framebuffer");' in fb
     (root / "panel.inc").write_text(function(fb, "static bool consumeOptionalBootArming()"))
     k = (root / "kernel/PhxBringup/PhxBringup.cpp").read_text()
     (root / "fields.inc").write_text(lines(k, "    uint32_t krackanGb", "    uint32_t sampledGb"))
@@ -145,13 +147,16 @@ def build(root):
     subprocess.run(["c++", "-std=c++17", *flags, "-pthread", "-Wno-unused-function",
                     HERE / "worker.cpp", "-o", "worker"], cwd=root, check=True)
     subprocess.run([root / "worker"], cwd=root, check=True, timeout=15)
-    # Run both with and without the legacy override. Unknown layouts must still fail.
+    # Run both with and without the override. It admits an unsampled 0x242 with a
+    # warning. Unknown layouts must still fail.
     for value in ("0", "1"):
         result = subprocess.run([root / "sim"], cwd=root, stderr=subprocess.PIPE, text=True,
                                 env=dict(os.environ, RADV_DARWIN_ALLOW_ADDRCFG=value, RADV_DARWIN_CANNED=""), timeout=15)
         if result.returncode:
             sys.exit(result.stderr or f"sim exited {result.returncode}")
-        print("PASS expected rejections with RADV_DARWIN_ALLOW_ADDRCFG=" + value)
+        assert ("was not sampled by the kernel" in result.stderr) == (value == "1"), result.stderr
+        print("PASS RADV_DARWIN_ALLOW_ADDRCFG=" + value + ": unknown layouts rejected, unsampled 0x242 " +
+              ("accepted with a warning" if value == "1" else "rejected"))
 
 
 if __name__ == "__main__":

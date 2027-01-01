@@ -91,14 +91,21 @@ void simulate(const void *wire, unsigned expected) {
     k.info.flags = 0;
     k.info.gb_addr_config = 0x142;
     assert(!acd_native_handshake(&k, &d, &core)); // original Yoga kext
+    assert(core.krackan_gb == 0x142);
+    // Ambiguous old Strix constant: refused unless the user sets the override.
+    const char *env = getenv("RADV_DARWIN_ALLOW_ADDRCFG");
+    const bool override = env && !strcmp(env, "1");
     k.info.gb_addr_config = 0x242;
-    assert(acd_native_handshake(&k, &d, &core) == -ENODEV); // ambiguous old Strix constant
-    k.info.flags = N48N_INFO_GB_SAMPLED;
+    assert(acd_native_handshake(&k, &d, &core) == (override ? 0 : -ENODEV));
+    assert(core.krackan_gb == (override ? 0x242u : 0x142u));
+    // Unknown values stay refused, sampled or not, with or without the override.
     const unsigned invalid[] = {0, 0xffffffff, 0x342};
-    for (unsigned i=0; i<ARRAY_SIZE(invalid); i++) {
-        k.info.gb_addr_config = invalid[i];
+    for (unsigned i=0; i<2*ARRAY_SIZE(invalid); i++) {
+        k.info.flags = i & 1 ? N48N_INFO_GB_SAMPLED : 0;
+        k.info.gb_addr_config = invalid[i/2];
         assert(acd_native_handshake(&k, &d, &core) == -ENODEV);
     }
+    k.info.flags = N48N_INFO_GB_SAMPLED;
     k.info.gb_addr_config = expected;
     k.info.gc_version = 0xb0500;
     assert(acd_native_handshake(&k, &d, &core) == -ENODEV);

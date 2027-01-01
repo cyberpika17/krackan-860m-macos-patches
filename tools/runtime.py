@@ -17,6 +17,8 @@ RADV = Path("nvmtl/libvulkan_radeon.dylib")
 CONVERTER = Path("nvmtl/libvcnvt.dylib")
 ICD = Path("nvmtl/radeon_icd.json")
 ITEMS = ("NVMTLDriver.bundle", "nvmtl")
+# Staging never writes below these, even through a linked parent directory.
+FORBIDDEN = tuple(Path(p) for p in ("/Library", "/System", "/usr", "/bin", "/sbin", "/private/var/db"))
 
 
 def regular_file(path):
@@ -46,7 +48,19 @@ def check(root):
     codesign("--verify", "--strict", str(links / RADV))
 
 
-def stage(source, rebuilt, output):
+def no_links(folder):
+    """Refuse a tree that contains any link, whatever it points to."""
+    for base, dirs, files in os.walk(folder, followlinks=False, onerror=raise_error):
+        for name in dirs + files:
+            if (Path(base) / name).is_symlink():
+                raise ValueError(f"refusing link inside the input: {Path(base) / name}")
+
+
+def raise_error(error):
+    raise error
+
+
+def stage(source, rebuilt, output, forbidden=FORBIDDEN):
     """Never modify the input, an existing destination or the live system tree."""
     if os.geteuid() == 0:
         raise ValueError("stage as a regular user")
@@ -54,8 +68,19 @@ def stage(source, rebuilt, output):
     output = output.absolute()
     if output.exists() or output.is_symlink():
         raise ValueError("use a new output directory")
-    if source in output.resolve().parents:
+    # Follow links in the parent first. Every later write uses the resolved path.
+    output = output.parent.resolve(strict=True) / output.name
+    if output.exists() or output.is_symlink():
+        raise ValueError("use a new output directory")
+    if output == Path(output.anchor):
+        raise ValueError("refusing the root directory as output")
+    for literal in forbidden:
+        for root in (Path(literal), Path(literal).resolve()):
+            if output == root or root in output.parents:
+                raise ValueError(f"refusing output inside {root}")
+    if source == output or source in output.parents:
         raise ValueError("output must be outside the input tree")
+    no_links(source)
     regular_file(rebuilt)
     for name in (PLUGIN, CONVERTER, ICD):
         regular_file(source / name)
@@ -72,7 +97,7 @@ def stage(source, rebuilt, output):
         links = root / LINKS
         links.mkdir(parents=True)
         for item in ITEMS:
-            shutil.copytree(source / item, gpu / item, symlinks=True)
+            shutil.copytree(source / item, gpu / item)
             (links / item).symlink_to(os.path.relpath(gpu / item, links))
         dest = gpu / RADV
         if dest.is_symlink():

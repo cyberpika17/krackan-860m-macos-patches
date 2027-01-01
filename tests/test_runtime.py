@@ -116,3 +116,65 @@ class LinkedRuntime(unittest.TestCase):
             self.stage()
         self.assertEqual(self.built.read_bytes(), b"rebuilt")
         self.assertFalse(self.calls)
+
+    def snapshot(self, folder):
+        return sorted((str(p), p.is_symlink(), p.read_bytes() if p.is_file() else None)
+                      for p in folder.rglob("*"))
+
+    def test_linked_parent_into_forbidden_root(self):
+        base = self.src.parent
+        forbidden = base / "fake-root" / "Library"
+        (forbidden / "GPUBundles").mkdir(parents=True)
+        (base / "alias").symlink_to(forbidden / "GPUBundles")
+        before = self.snapshot(base)
+        for output in (base / "alias" / "offline", forbidden / "offline", base / "alias" / ".." / "new"):
+            with self.subTest(output=output):
+                with self.assertRaisesRegex(ValueError, "refusing output inside"):
+                    rt.stage(self.src, self.built, output, forbidden=(forbidden,))
+        self.assertEqual(self.snapshot(base), before)
+        self.assertFalse(self.calls)
+        # The same linked parent is usable when it is not forbidden, and the result is the resolved path.
+        rt.stage(self.src, self.built, base / "alias" / "offline", forbidden=())
+        rt.check(forbidden / "GPUBundles" / "offline")
+
+    def test_real_forbidden_roots(self):
+        for output in ("/Library/x/offline", "/System/offline", "/usr/local/offline", "/bin/offline",
+                       "/sbin/offline", "/private/var/db/offline"):
+            if Path(output).parent.is_dir():
+                with self.subTest(output=output):
+                    with self.assertRaisesRegex(ValueError, "refusing output inside"):
+                        rt.stage(self.src, self.built, Path(output))
+        with self.assertRaises(ValueError):
+            rt.stage(self.src, self.built, Path("/"))
+        self.assertFalse(self.calls)
+
+    def test_link_inside_source(self):
+        base = self.src.parent
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "secret").write_bytes(b"secret")
+        cases = {"file": (self.src / "nvmtl" / "extra.dylib", outside / "secret"),
+                 "directory": (self.src / "NVMTLDriver.bundle" / "Contents" / "Resources", outside),
+                 "dangling": (self.src / "nvmtl" / "gone", base / "missing"),
+                 "top": (self.src / "notes", outside)}
+        for kind, (link, target) in cases.items():
+            with self.subTest(kind=kind):
+                link.symlink_to(target)
+                before = self.snapshot(base)
+                with self.assertRaisesRegex(ValueError, "refusing link inside the input"):
+                    self.stage()
+                self.assertEqual(self.snapshot(base), before)
+                self.assertFalse(self.output.exists())
+                link.unlink()
+        self.assertFalse(self.calls)
+        self.stage()
+
+    def test_check_writes_nothing(self):
+        self.stage()
+        before = self.snapshot(self.output)
+        stat = {p: p.lstat().st_mtime_ns for p in self.output.rglob("*")}
+        self.calls.clear()
+        rt.check(self.output)
+        self.assertEqual(self.calls, ["--verify"])
+        self.assertEqual(self.snapshot(self.output), before)
+        self.assertEqual({p: p.lstat().st_mtime_ns for p in self.output.rglob("*")}, stat)

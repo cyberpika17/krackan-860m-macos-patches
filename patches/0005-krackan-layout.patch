@@ -1,5 +1,5 @@
 diff --git a/kernel/PhxBringup/PhxBringup.cpp b/kernel/PhxBringup/PhxBringup.cpp
-index 93eb4ea..62149e7 100644
+index 93eb4ea..abb6ba9 100644
 --- a/kernel/PhxBringup/PhxBringup.cpp
 +++ b/kernel/PhxBringup/PhxBringup.cpp
 @@ -639,8 +639,7 @@ struct PhxGfxRbFrame {
@@ -29,7 +29,7 @@ index 93eb4ea..62149e7 100644
      uint32_t rreg(uint32_t reg) const;
      void wreg(uint32_t reg, uint32_t value) const;
      uint32_t smuPoll() const;
-@@ -2242,6 +2244,26 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
+@@ -2242,6 +2244,28 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
      return SYSCTL_OUT(req, outBuf, static_cast<size_t>(outLen) + 1u);
  }
  
@@ -43,10 +43,12 @@ index 93eb4ea..62149e7 100644
 +    constexpr uint32_t reg = 0x263e; // GC 11.5: 0x1260 + 0x13de, as in phxwake_fast
 +    if (!mmioBase || !mmio || mmio->getLength() < (reg + 1u) * 4u)
 +        return false;
++    // Each sample is two consecutive reads. They must agree with each other and with the first accepted sample.
 +    const uint32_t gb = rreg(reg);
++    const uint32_t again = rreg(reg);
 +    const uint32_t previous = sampledGb();
-+    if ((gb != 0x142u && gb != 0x242u) || (previous && previous != gb)) {
-+        IOLog("PhxBringup: refusing Krackan GB_ADDR_CONFIG 0x%x (previous 0x%x)\n", gb, previous);
++    if (gb != again || (gb != 0x142u && gb != 0x242u) || (previous && previous != gb)) {
++        IOLog("PhxBringup: refusing Krackan GB_ADDR_CONFIG 0x%x, reread 0x%x (previous 0x%x)\n", gb, again, previous);
 +        return false;
 +    }
 +    __atomic_store_n(&krackanGb, gb, __ATOMIC_RELEASE);
@@ -56,7 +58,7 @@ index 93eb4ea..62149e7 100644
  IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
      if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !gpuLock)
          return kIOReturnNotReady;
-@@ -2255,6 +2277,10 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+@@ -2255,6 +2279,10 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
      if ((qi == 1 && suspended) || (!suspended && wakeWbinvdPending))
          runWakeWbinvd();
      IOLockLock(gpuLock);
@@ -67,7 +69,7 @@ index 93eb4ea..62149e7 100644
      GpuQueue &q = gq[qi];
      __atomic_store_n(&q.ready, false, __ATOMIC_RELEASE);
      const uint32_t savedGen = __atomic_load_n(&q.gen, __ATOMIC_RELAXED);
-@@ -5740,7 +5766,13 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
+@@ -5740,7 +5768,13 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
          inf.reserved[0] = owner->vcnFirmware();
      }
      inf.vmid = PHXN_VMID;

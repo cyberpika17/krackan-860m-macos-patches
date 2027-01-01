@@ -1,8 +1,8 @@
 diff --git a/kernel/PhxAccel/accel/phxfb.cpp b/kernel/PhxAccel/accel/phxfb.cpp
-index e927e8c..d4374a8 100644
+index e927e8c..7317587 100644
 --- a/kernel/PhxAccel/accel/phxfb.cpp
 +++ b/kernel/PhxAccel/accel/phxfb.cpp
-@@ -830,18 +830,23 @@ static bool consumeOptionalBootArming()
+@@ -830,18 +830,25 @@ static bool consumeOptionalBootArming()
      if (!opts) return false;
      OSObject *o = opts->copyProperty("phxfb-boot");
      const bool armed = o != nullptr;
@@ -18,26 +18,18 @@ index e927e8c..d4374a8 100644
 +        }
          o = opts->copyProperty("phxfb-boot");
          stuck = o != nullptr;
--        PFBLOG("NVRAM phxfb-boot consumed (%s)", stuck ? "still set (non-writable NVRAM)" : "removed and committed");
-+        PFBLOG("phxfb-boot removal: sync request %s, key %s",
-+               synced ? "accepted" : "failed", stuck ? "still set" : "absent");
+         PFBLOG("NVRAM phxfb-boot consumed (%s)", stuck ? "still set (non-writable NVRAM)" : "removed and committed");
++        // The sync result is logged only. Its meaning on real NVRAM is unknown, so it never decides.
++        PFBLOG("phxfb-boot sync request %s (informational)%s", synced ? "accepted" : "not confirmed",
++               stuck ? "; key still set, declining the panel" : "");
          OSSafeReleaseNULL(o);
      }
      opts->release();
 -    return armed;
-+    return armed && synced && !stuck;
++    return armed && !stuck;
  }
  
  static bool verifyConsoleBarCandidate(IODeviceMemory *barMem, uint32_t barIdx, uint64_t barOff,
-@@ -933,7 +938,7 @@ bool PhxAMDFB::start(IOService *provider)
-         return false;
-     }
-     if (!consumeOptionalBootArming()) {
--        PFBLOG("not armed (nvram phxfb-boot is not set): leaving the firmware framebuffer");
-+        PFBLOG("not armed or could not consume phxfb-boot: leaving the firmware framebuffer");
-         return false;
-     }
-     fPCI = OSDynamicCast(IOPCIDevice, provider);
 diff --git a/kernel/StrixAMDFB/Info.plist b/kernel/StrixAMDFB/Info.plist
 index b6620f3..0a16525 100644
 --- a/kernel/StrixAMDFB/Info.plist
